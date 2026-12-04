@@ -7,6 +7,7 @@ import org.springframework.stereotype.Component;
 
 import java.util.List;
 import java.time.Instant;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.format.DateTimeParseException;
 
@@ -19,6 +20,17 @@ public class JobAlertScheduler {
 
     private static final String ALERT_EMAIL = "cyrrilann@gmail.com";
     private static final int MAX_EMAILS_PER_CYCLE = 10;
+    private static final Duration MAX_JOB_AGE = Duration.ofHours(48);
+    private final Clock clock;
+
+    public JobAlertScheduler() {
+        this(Clock.systemUTC());
+    }
+
+    // Fixed clocks let tests verify the exact 48-hour boundary.
+    JobAlertScheduler(Clock clock) {
+        this.clock = clock;
+    }
 
     // Companies where a matching Summer 2027 internship should stand out immediately.
     // Keep this list small and easy to edit.
@@ -93,36 +105,49 @@ public class JobAlertScheduler {
         java.time.Instant dayEnd = dayStart.plus(1, java.time.temporal.ChronoUnit.DAYS);
         long sentToday = seenJobRepository.countByAlertedAtGreaterThanEqualAndAlertedAtLessThan(dayStart, dayEnd);
 
+        int invalid = 0, stale = 0, future = 0, duplicates = 0, baselined = 0;
+        boolean capped = false, emailFailed = false;
         for (AdzunaPosting job : jobs) {
             Instant postedAt;
             try {
                 postedAt = Instant.parse(job.created());
             } catch (DateTimeParseException | NullPointerException e) {
+                invalid++;
                 System.out.println("Skipping job with invalid creation date: " + job.id());
                 continue;
             }
-            Instant now = Instant.now();
-            if (postedAt.isBefore(now.minus(Duration.ofHours(48))) || postedAt.isAfter(now)) {
+            // Use the same reference time for eligibility and the email age.
+            Instant now = clock.instant();
+            if (!isFresh(postedAt, now)) {
+                if (postedAt.isAfter(now)) future++; else stale++;
                 System.out.println("Skipping job outside freshness window: " + job.id() + " created=" + postedAt);
                 continue;
             }
             String fingerprint = fingerprint(job);
             boolean sameId = seenJobRepository.existsByCompanyNameAndExternalJobId(sourceKey, job.id());
             boolean sameOpening = seenJobRepository.existsByFingerprint(fingerprint);
-            if (sameId || sameOpening) continue;
+            if (sameId || sameOpening) {
+                duplicates++;
+                continue;
+            }
 
-            // On the first run, establish a baseline without emailing older results.
+            // Preserve existing first-run policy: baseline even fresh jobs without emailing.
             if (firstRun) {
                 seenJobRepository.save(new SeenJob(sourceKey, job.id(), job.title(), job.url(),
                     fingerprint, job.location(), null));
+                baselined++;
                 continue;
             }
 
             // Don't mark unalerted jobs as seen: they remain eligible next scan/day.
-            if (sent >= MAX_EMAILS_PER_CYCLE || sentToday >= MAX_EMAILS_PER_DAY) break;
+            if (sent >= MAX_EMAILS_PER_CYCLE || sentToday >= MAX_EMAILS_PER_DAY) {
+                capped = true;
+                break;
+            }
             try {
-                sendAlertEmail(job.company(), job.title(), job.url(), postedAt);
+                sendAlertEmail(job.company(), job.title(), job.url(), postedAt, now);
             } catch (RuntimeException e) {
+                emailFailed = true;
                 System.err.println("Stopping alerts after email failure: " + e.getMessage());
                 break;
             }
@@ -131,7 +156,16 @@ public class JobAlertScheduler {
             sent++;
             sentToday++;
         }
+        // Counts cover inspected jobs only; a cap or email failure can stop the scan early.
+        System.out.printf("Adzuna summary: fetched=%d invalid=%d stale=%d future=%d duplicates=%d baselined=%d alerted=%d capped=%b emailFailed=%b%n",
+            jobs.size(), invalid, stale, future, duplicates, baselined, sent, capped, emailFailed);
         return sent;
+    }
+
+    // Provider creation time is not necessarily the employer's original posting time.
+    // Reject unknown timezone formats rather than guessing; exactly 48 hours is eligible.
+    static boolean isFresh(Instant postedAt, Instant now) {
+        return !postedAt.isAfter(now) && !postedAt.isBefore(now.minus(MAX_JOB_AGE));
     }
 
     // Distinct locations remain distinct opportunities. Normalization removes harmless
@@ -145,8 +179,9 @@ public class JobAlertScheduler {
             .replaceAll("[^a-z0-9]+", " ").trim().replaceAll("\\s+", " ");
     }
 
-    private void sendAlertEmail(String companyName, String title, String url, Instant postedAt) {
-        long ageHours = Duration.between(postedAt, Instant.now()).toHours();
+    private void sendAlertEmail(String companyName, String title, String url, Instant postedAt, Instant now) {
+        long ageHours = Duration.between(postedAt, now).toHours();
+        String ageLabel = ageHours == 0 ? "Less than 1 hour ago" : ageHours + (ageHours == 1 ? " hour ago" : " hours ago");
         String priorityLabel = getPriorityLabel(companyName, title);
         boolean highPriority = priorityLabel != null;
 
@@ -160,7 +195,7 @@ public class JobAlertScheduler {
             "<a href='" + url + "' style='display:block;background:#1a1a24;border:1px solid #2a2a3a;border-radius:8px;padding:14px 16px;text-decoration:none;'>" +
             "<span style='color:#e8e8f0;font-size:14px;font-weight:600;'>" + title + "</span><br>" +
             "<span style='color:#6c63ff;font-size:12px;'>" + companyName + " → View & Apply</span><br>" +
-            "<span style='color:#a0a0b0;font-size:12px;'>Adzuna creation date: " + postedAt + " (" + ageHours + " hours ago)</span>" +
+            "<span style='color:#a0a0b0;font-size:12px;'>Adzuna creation date: " + postedAt + " (" + ageLabel + ")</span>" +
             "</a></div>";
 
         String html = EmailService.baseTemplate(content, highPriority ? "High Priority Job Alert" : "New Job Alert");
