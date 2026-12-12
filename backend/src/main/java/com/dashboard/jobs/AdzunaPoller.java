@@ -38,13 +38,14 @@ public class AdzunaPoller {
         "software engineer intern 2027",
         "software engineer co-op spring 2027",
         "software developer co-op spring 2027",
-        "software engineering co-op 2027",
-        "product manager intern",
-        "product management intern 2027",
-        "product management intern spring 2027",
-        "product management co-op spring 2027",
-        "product management intern winter 2027",
-        "product strategy intern spring 2027"
+        "software engineering co-op 2027"
+        // Product-management queries paused for SWE-only discovery; keep for easy reactivation.
+        // "product manager intern",
+        // "product management intern 2027",
+        // "product management intern spring 2027",
+        // "product management co-op spring 2027",
+        // "product management intern winter 2027",
+        // "product strategy intern spring 2027"
     );
 
     // Company name fragments to exclude (matched as substrings, lowercase).
